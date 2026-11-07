@@ -143,7 +143,9 @@ class AutoSwitchSettings:
     # minute of that hour. An optional move skips an account short of this; a
     # forced one ranks such accounts last, by the most work they can take. An
     # hour rather than the last two readings, which right after a switch
-    # measure a burst (6.1 against 2.4 a minute on 2026-10-13). 0 turns it off.
+    # measure a burst (6.1 against 2.4 a minute on 2026-10-13). An account with
+    # at least 20 percentage points of its own window left is enough whatever
+    # the pace (autoswitch.LANDING_ROOM_ENOUGH_PCT). 0 turns it off.
     landing_min_minutes: float = 10.0
     # Spend a 5-hour window that is about to reset before the capacity in it
     # is lost. A window's unused quota is gone at its reset, while the active

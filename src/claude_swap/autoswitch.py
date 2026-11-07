@@ -599,6 +599,13 @@ _PROJECTION_MAX_SPAN_S = 900.0
 # minimum at 61 points and kept an account with 42 out of rotation.
 FLEET_PACE_WINDOW_S = 3600.0
 
+# A landing never needs more than this many percentage points of the target's
+# own 5h window, whatever the pace: an account with that much room left is a
+# landing target. On 2026-11-01 at 4.1 points a minute the minimum came to 41
+# points and held out an account with 41 points left and one with 28, which
+# left too much quota unused (owner: 20 or more points left is never held out).
+LANDING_ROOM_ENOUGH_PCT = 20.0
+
 
 def _projected_crossing(
     prev: tuple[float, dict] | None,
@@ -2670,7 +2677,8 @@ class AutoSwitchEngine:
         expiring: list[tuple[tuple, str]] = []
         # The least room a target must have: landing_min_minutes at the fleet's
         # pace over the last hour, floored at burnRate (see _fleet_pace and
-        # _room_points).
+        # _room_points), and never more than LANDING_ROOM_ENOUGH_PCT of the
+        # target's own window (applied per candidate below).
         pace = max(self._fleet_pace(now), settings.burn_rate)
         min_room = settings.landing_min_minutes * pace
         active_expiry_ts = (
@@ -2685,9 +2693,11 @@ class AutoSwitchEngine:
             any_known = True          # it EXISTS and is readable either way
             if h <= 0:
                 continue  # itself at its limit — never a target
-            room = _room_points(usage.get(num), now, self._weights.get(num, 1.0), settings)
-            # landingMinMinutes 0 makes min_room 0, which nothing falls short of.
-            short = room is not None and room < min_room
+            weight = self._weights.get(num, 1.0)
+            room = _room_points(usage.get(num), now, weight, settings)
+            # landingMinMinutes 0 makes min_room 0, which nothing falls short of;
+            # LANDING_ROOM_ENOUGH_PCT of the account's own window is always enough.
+            short = room is not None and room < min(min_room, LANDING_ROOM_ENOUGH_PCT * weight)
             if short and trigger in ("runway", "consume-first"):
                 # Under its limit but unable to take landing_min_minutes of the
                 # current pace: moving there by choice would only bring the next

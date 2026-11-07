@@ -8903,13 +8903,40 @@ class TestLandingRoom:
 
     def test_when_nothing_can_take_it_the_most_room_wins(self, temp_home):
         h = self._harness(temp_home)
-        roomy = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 70.0, "resets_at": self._at(105)}}
-        # An hour at 26 points a minute needs 260 points, more than anyone holds.
+        # An hour at 26 points a minute needs 260 points, and every candidate is
+        # also under the 20-point cap: #8 holds 12, #18 18, the 5x #19 15.
         self._hour_at(h, 26.0)
-        assert self._two_ticks(h, 40.0, 93.0, seconds=120.0, **{"18": roomy}) is (
+        tight = lambda pct, wk=56.0, days=127: {
+            "five_hour": {"pct": pct, "resets_at": self._at(4.2)},
+            "seven_day": {"pct": wk, "resets_at": self._at(days)},
+        }
+        override = {"8": tight(80.0), "18": tight(74.0, 70.0, 105), "19": tight(95.0, 50.0, 70)}
+        assert self._two_ticks(h, 40.0, 93.0, seconds=120.0, **override) is TickOutcome.SWITCHED
+        assert h.active_number() == 18
+
+    def _runway_target(self, pct5: float) -> dict:
+        """#18 with a weekly runway well past #16's, at ``pct5`` of its 5h window."""
+        return {"five_hour": {"pct": pct5, "resets_at": self._at(4.0)},
+                "seven_day": {"pct": 30.0, "resets_at": self._at(10)}}
+
+    def test_twenty_points_left_is_always_enough(self, temp_home):
+        """2026-11-01: at 4.1 a minute the minimum was 41 points and held out an
+        account with 28 points left. 20 points of its own window is enough."""
+        h = self._harness(temp_home)
+        self._hour_at(h, 5.0)   # 50 points needed by the pace alone
+        assert self._two_ticks(h, 4.0, 26.0, **{"18": self._runway_target(64.0)}) is (
             TickOutcome.SWITCHED
         )
         assert h.active_number() == 18
+
+    def test_under_twenty_points_and_short_of_the_pace_is_held_out(self, temp_home):
+        h = self._harness(temp_home)
+        self._hour_at(h, 5.0)
+        # 15 points: under the cap and under the pace's 50, so no move by choice.
+        assert self._two_ticks(h, 4.0, 26.0, **{"18": self._runway_target(77.0)}) is (
+            TickOutcome.NO_ACTION
+        )
+        assert h.active_number() == 16
 
     def test_zero_turns_it_off(self, temp_home):
         h = self._harness(temp_home, landing_min_minutes=0.0)
