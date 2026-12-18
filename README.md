@@ -122,7 +122,9 @@ Defaults like the threshold and cooldown are configurable with `cswap config set
 
 ### Resume sessions a usage limit stopped
 
-When a usage limit stops a Claude Code session, Claude Code continues it only after that limit resets, and a session hosted by an editor extension may not continue on its own at all. `cswap rewake` is a Claude Code hook that continues the session as soon as the account `cswap auto` has active is under its switch limit, which after a switch is usually within seconds.
+When a usage limit stops a Claude Code session, Claude Code continues it only after that limit resets, and a session hosted by an editor extension may not continue on its own at all. `cswap rewake` is a Claude Code hook that continues the session once `cswap auto` has the account it stopped on active again and that account is under its switch limit.
+
+A session continues only on the account it ran on. Claude Code refuses a session's request under any other login ("Nothing was sent: this session can't continue on your current sign-in"), and moving the conversation to another account is your decision, made with Claude Code's "Continue in a copy" action. `cswap rewake` therefore never wakes a session after cswap has moved to another account. It keeps waiting instead, because cswap can return to the session's account within the wait.
 
 Register it in `~/.claude/settings.json`:
 
@@ -146,11 +148,11 @@ Register it in `~/.claude/settings.json`:
 }
 ```
 
-Use the full path to `cswap` when the editor's environment does not have it on `PATH`. Claude Code starts the hook in the background when a turn ends on a rate limit. Once the active account is under its limit, `cswap rewake` exits 42 and the command turns that into the exit code 2 that wakes the session with a reminder to continue the task; any other exit leaves the session as it was. The wake status is not 2 itself because a usage error exits 2, and so does a cswap version without this command; mapped this way, such a failure never wakes a session, and so cannot wake it in a loop.
+Use the full path to `cswap` when the editor's environment does not have it on `PATH`. Claude Code starts the hook in the background when a turn ends on a rate limit. Once the account the session stopped on is active and under its limit, `cswap rewake` exits 42 and the command turns that into the exit code 2 that wakes the session with a reminder to continue the task; any other exit leaves the session as it was. The wake status is not 2 itself because a usage error exits 2, and so does a cswap version without this command; mapped this way, such a failure never wakes a session, and so cannot wake it in a loop.
 
-- The account that was active at the stop counts only once a reading taken after the stop shows it under its limit. Another account counts on any reading from the last 15 minutes. The hook reads the usage store that `cswap auto` keeps current and sends no usage requests of its own.
+- The account that was active at the stop counts only once a reading taken after the stop shows it under its limit, because the reading before the stop is the one that ran out. While cswap has another account active, the hook keeps waiting and logs once which account it waits for. When cswap had no active account at the stop, the account the session ran on is unknown and the session is left for you. The hook reads the usage store that `cswap auto` keeps current and sends no usage requests of its own.
 - A session that has replied, or received a typed prompt, since the stop is left alone, and a newer stop of the same session takes over from the older hook.
-- Wakes are at least 10 seconds apart (`--spacing`), so sessions stopped together do not reach the new account at the same moment.
+- Wakes are at least 10 seconds apart (`--spacing`), so sessions stopped together do not send their first requests at the same moment.
 - A session that stops again after two wakes within 30 minutes is left for you, so a wake cannot loop.
 - It gives up after 5 h 45 min (`--max-wait`), inside the 6-hour `timeout` above. Every decision is logged to `claude-swap.log` as a `Rewake:` line.
 

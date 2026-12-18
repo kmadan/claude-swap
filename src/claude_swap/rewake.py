@@ -1,18 +1,27 @@
-"""Wake a Claude Code session that a usage limit stopped, once cswap can serve it.
+"""Wake a Claude Code session that a usage limit stopped, once its account has room again.
 
 Claude Code's own automatic continue waits for the reset of the window that
 stopped the session, and a session hosted by an editor extension may not start
-that wait at all. When cswap has already moved the login to an account with
-room, both leave the session idle for hours that the fleet could have covered.
+that wait at all.
+
+A session continues only on the account it ran on. Claude Code binds each
+session to the login it runs under and refuses a request made under any other
+login ("Nothing was sent: this session can't continue on your current
+sign-in", recorded as ``stored_login_refused`` with the refusal
+``session_owner_profile``). Moving the conversation to another account is the
+user's decision, made with Claude Code's "Continue in a copy" action, because
+the copy sends the earlier messages to that account. A wake made after cswap
+has moved the login to another account therefore ends in that refusal, and
+this command makes none.
 
 ``cswap rewake`` runs as a Claude Code ``StopFailure`` hook with
 ``asyncRewake: true``. Claude Code starts it in the background when a turn ends
 on an API error and passes the hook input as JSON on stdin. When the error is a
-rate limit, the command waits until the account cswap has active is under its
-switch limit, then exits with ``WAKE_EXIT_CODE``. The registered command maps
-that status to the 2 that wakes the idle session, and the text written to
-stderr reaches Claude as a reminder to continue. Every other outcome exits 0,
-which wakes nothing.
+rate limit, the command waits until cswap has the account that stopped active
+and a reading shows it under its switch limit, then exits with
+``WAKE_EXIT_CODE``. The registered command maps that status to the 2 that
+wakes the idle session, and the text written to stderr reaches Claude as a
+reminder to continue. Every other outcome exits 0, which wakes nothing.
 
 The wake status is not 2 itself because argparse exits 2 on a usage error, and
 so does any cswap without this command. Mapped through the registration, such
@@ -21,17 +30,24 @@ failed the same way on every stop cannot turn into a loop.
 
 The account active when the stop happened only counts once a reading taken
 after the stop shows it under its limit, because the reading before the stop is
-the one that ran out. Another account counts on any reading recent enough to
-trust. The command does not fetch usage itself: ``cswap auto`` keeps the store
-current, and this reads it.
+the one that ran out. While cswap has another account active the command keeps
+waiting, since cswap can return to the stopped account within the wait, and it
+logs once that it is waiting. When cswap has no active account at the stop,
+the account the session ran on is unknown and the command leaves the session
+for the user. The command does not fetch usage itself: ``cswap auto`` keeps the
+store current, and this reads it.
 
 It stays quiet when the session needs no help. A session that has produced a
 new reply, or received a typed prompt, since the stop is left alone, and when
 the same session stops again the newer hook process takes over from the older
-one. Wakes are spaced so sessions stopped together do not all land on the new
-account at once, and a session woken twice within half an hour without
+one. Wakes are spaced so sessions stopped together do not all send their first
+request at once, and a session woken twice within half an hour without
 recovering is left for the user, so a wake that keeps hitting a limit cannot
 loop.
+
+A switch that lands between the stop and this command's first reading makes
+the new account look like the one that stopped, and a wake in that case meets
+the refusal above.
 """
 
 from __future__ import annotations
@@ -62,10 +78,6 @@ DEFAULT_SPACING_S = 10.0
 # exits cleanly rather than being killed.
 DEFAULT_MAX_WAIT_S = 5.75 * 3600
 
-# A reading of an account other than the one that stopped is trusted this long.
-# Candidates are read less often than the active account, and an account that
-# has not been used since its reading cannot have filled up in the meantime.
-OTHER_ACCOUNT_MAX_AGE_S = 900.0
 # Wakes allowed per session inside the window before the session is left alone.
 MAX_WAKES = 2
 WAKE_WINDOW_S = 1800.0
@@ -295,10 +307,17 @@ def run_rewake(
             short, MAX_WAKES, WAKE_WINDOW_S / 60,
         )
         return 0, ""
+    if stopped_on is None:
+        _logger.info(
+            "Rewake: session %s stopped (%s) while cswap had no active account; "
+            "leaving it for the user, since the account it ran on is unknown",
+            short, payload.get("error"),
+        )
+        return 0, ""
     _logger.info(
-        "Rewake: session %s stopped (%s) on account %s; waiting for an account "
-        "under its limit",
-        short, payload.get("error"), stopped_on or "unknown",
+        "Rewake: session %s stopped (%s) on account %s; waiting for that account "
+        "to be active and under its limit",
+        short, payload.get("error"), stopped_on,
     )
 
     def owner(data: dict) -> bool:
@@ -324,13 +343,13 @@ def run_rewake(
 
         return change
 
-    def ready(obs: Observation, now: float) -> bool:
-        if obs.active is None or not obs.under_limit or obs.fetched_at is None:
+    def ready(obs: Observation) -> bool:
+        # Only the account the session ran on can continue it: Claude Code
+        # refuses the session's next request under any other login.
+        if obs.active != stopped_on or not obs.under_limit or obs.fetched_at is None:
             return False
-        if obs.active == stopped_on:
-            # The reading before the stop is the one that ran out.
-            return obs.fetched_at > started
-        return now - obs.fetched_at <= OTHER_ACCOUNT_MAX_AGE_S
+        # The reading before the stop is the one that ran out.
+        return obs.fetched_at > started
 
     def leave_alone() -> str | None:
         if not deps.session_alive():
@@ -341,13 +360,14 @@ def run_rewake(
             return "the session continued without a wake"
         return None
 
+    told_elsewhere = False
     while True:
         now = deps.clock()
         if now - started > max_wait_s:
             _logger.info(
-                "Rewake: session %s waited %.0f minutes without an account under "
-                "its limit; giving up",
-                short, (now - started) / 60,
+                "Rewake: session %s waited %.0f minutes for account %s to be active "
+                "and under its limit; giving up",
+                short, (now - started) / 60, stopped_on,
             )
             return 0, ""
         reason = leave_alone()
@@ -355,7 +375,14 @@ def run_rewake(
             _logger.info("Rewake: session %s left alone: %s", short, reason)
             return 0, ""
         obs = deps.observe()
-        if ready(obs, now):
+        if obs.active is not None and obs.active != stopped_on and not told_elsewhere:
+            told_elsewhere = True
+            _logger.info(
+                "Rewake: session %s waits for account %s; cswap is on account %s, "
+                "where the session cannot continue",
+                short, stopped_on, obs.active,
+            )
+        if ready(obs):
             slot = state.update(claim(now))
             if slot is None:
                 _logger.info(
@@ -371,7 +398,7 @@ def run_rewake(
                 _logger.info("Rewake: session %s left alone: %s", short, reason)
                 return 0, ""
             obs = deps.observe()
-            if ready(obs, deps.clock()):
+            if ready(obs):
                 woke = deps.clock()
                 state.update(record_wake(woke))
                 _logger.info(
