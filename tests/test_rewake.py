@@ -92,18 +92,18 @@ class TestWaitsForUsage:
 
     def test_a_subagent_stop_is_left_to_the_main_thread(self, tmp_path):
         world = World()
-        world.at(1.0, world.set("14", True, -5.0))
+        world.at(1.0, world.set("8", True, -5.0))
         payload = dict(_payload(), agent_id="a28d78b9775c99ef9", agent_type="general-purpose")
         assert _run(world, tmp_path, payload) == (0, "")
         assert world.slept == []
 
-    def test_wakes_once_cswap_lands_on_an_account_under_its_limit(self, tmp_path):
+    def test_wakes_once_the_account_that_stopped_is_under_its_limit(self, tmp_path):
         world = World()
         start = world.now
-        world.at(30.0, world.set("14", True, -200.0))
+        world.at(30.0, world.set("8", True, -5.0))
         code, message = _run(world, tmp_path, _payload())
         assert code == WAKE_EXIT_CODE
-        assert "account 14" in message and "Continue the task" in message
+        assert "account 8" in message and "Continue the task" in message
         assert 30.0 <= world.now - start <= 40.0
 
     def test_the_account_that_stopped_needs_a_reading_after_the_stop(self, tmp_path):
@@ -120,18 +120,42 @@ class TestWaitsForUsage:
         assert code == WAKE_EXIT_CODE and "account 8" in message
         assert world.now - start >= 60.0
 
-    def test_a_stale_reading_of_another_account_is_not_trusted(self, tmp_path):
+    def test_another_account_under_its_limit_never_wakes_it(self, tmp_path, caplog):
+        # Claude Code refuses the session's next request under any login other
+        # than the one it ran on, so a wake there would only meet that refusal.
         world = World()
-        start = world.now
         world.at(10.0, world.set("14", True, -1000.0))
         world.at(90.0, world.set("14", True, -30.0))
-        code, _ = _run(world, tmp_path, _payload())
-        assert code == WAKE_EXIT_CODE
-        assert world.now - start >= 90.0
+        world.at(300.0, world.set("21", True, -5.0))
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            assert _run(world, tmp_path, _payload(), max_wait_s=600.0) == (0, "")
+        messages = [r.getMessage() for r in caplog.records]
+        waiting = [m for m in messages if "waits for account 8" in m]
+        assert len(waiting) == 1 and "cswap is on account 14" in waiting[0]
+        assert any("for account 8 to be active" in m and "giving up" in m for m in messages)
+        assert not any("waking session" in m for m in messages)
+
+    def test_a_switch_back_to_the_account_that_stopped_wakes_it(self, tmp_path):
+        world = World()
+        start = world.now
+        world.at(30.0, world.set("14", True, -5.0))  # cswap moves away
+        world.at(300.0, world.set("8", True, -5.0))  # and returns, with room
+        code, message = _run(world, tmp_path, _payload())
+        assert code == WAKE_EXIT_CODE and "account 8" in message
+        assert world.now - start >= 300.0
+
+    def test_an_unknown_account_at_the_stop_never_wakes_it(self, tmp_path, caplog):
+        world = World()
+        world.obs = Observation(None, False, None)
+        world.at(1.0, world.set("8", True, -5.0))
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            assert _run(world, tmp_path, _payload()) == (0, "")
+        assert world.slept == []
+        assert any("account it ran on is unknown" in r.getMessage() for r in caplog.records)
 
     def test_an_account_past_its_limit_never_wakes_it(self, tmp_path, caplog):
         world = World()
-        world.at(10.0, world.set("14", False, -5.0))
+        world.at(10.0, world.set("8", False, -5.0))
         with caplog.at_level(logging.INFO, logger="claude-swap"):
             assert _run(world, tmp_path, _payload(), max_wait_s=120.0) == (0, "")
         assert any("giving up" in r.getMessage() for r in caplog.records)
@@ -159,7 +183,7 @@ class TestLeavesTheSessionAlone:
         transcript = self._transcript(tmp_path)
         world = World()
         world.at(20.0, self._append(transcript, {"type": "assistant", "message": {}}))
-        world.at(60.0, world.set("14", True, -5.0))
+        world.at(60.0, world.set("8", True, -5.0))
         assert _run(world, tmp_path, _payload(transcript)) == (0, "")
 
     def test_a_typed_prompt_means_the_user_took_over(self, tmp_path):
@@ -167,7 +191,7 @@ class TestLeavesTheSessionAlone:
         world = World()
         prompt = {"type": "user", "message": {"content": [{"type": "text", "text": "continue"}]}}
         world.at(20.0, self._append(transcript, prompt))
-        world.at(60.0, world.set("14", True, -5.0))
+        world.at(60.0, world.set("8", True, -5.0))
         assert _run(world, tmp_path, _payload(transcript)) == (0, "")
 
     def test_tool_results_notifications_and_errors_do_not_count(self, tmp_path):
@@ -181,7 +205,7 @@ class TestLeavesTheSessionAlone:
             {"type": "assistant", "isSidechain": True, "message": {}},
         ]):
             world.at(5.0 + i, self._append(transcript, entry))
-        world.at(40.0, world.set("14", True, -5.0))
+        world.at(40.0, world.set("8", True, -5.0))
         code, _ = _run(world, tmp_path, _payload(transcript))
         assert code == WAKE_EXIT_CODE
 
@@ -194,7 +218,7 @@ class TestLeavesTheSessionAlone:
             )
 
         world.at(20.0, newer_stop)
-        world.at(60.0, world.set("14", True, -5.0))
+        world.at(60.0, world.set("8", True, -5.0))
         assert _run(world, tmp_path, _payload()) == (0, "")
 
     def test_a_session_woken_twice_recently_is_left_for_the_user(self, tmp_path):
@@ -205,7 +229,7 @@ class TestLeavesTheSessionAlone:
                            "wakes": [world.now - 600, world.now - 100]}}
             )
         )
-        world.at(1.0, world.set("14", True, -5.0))
+        world.at(1.0, world.set("8", True, -5.0))
         assert _run(world, tmp_path, _payload()) == (0, "")
         assert world.slept == []
 
@@ -217,7 +241,7 @@ class TestLeavesTheSessionAlone:
                            "wakes": [world.now - 4000, world.now - 3700]}}
             )
         )
-        world.at(1.0, world.set("14", True, -5.0))
+        world.at(1.0, world.set("8", True, -5.0))
         assert _run(world, tmp_path, _payload())[0] == WAKE_EXIT_CODE
 
 
@@ -226,7 +250,7 @@ class TestOrphanedHook:
         world = World()
         alive = {"value": True}
         world.at(20.0, lambda: alive.update(value=False))
-        world.at(60.0, world.set("14", True, -5.0))
+        world.at(60.0, world.set("8", True, -5.0))
         deps = RewakeDeps(
             observe=world.observe, state_dir=tmp_path, clock=world.clock,
             sleep=world.sleep, session_alive=lambda: alive["value"],
@@ -253,8 +277,9 @@ class TestSpacing:
     def test_a_wake_right_after_another_waits_its_turn(self, tmp_path):
         world = World()
         start = world.now
-        # cswap moves at the first poll, just as another session woke.
-        world.at(1.0, world.set("14", True, -5.0))
+        # The stopped account reads under its limit at the first poll, just as
+        # another session woke.
+        world.at(1.0, world.set("8", True, -5.0))
         _State(tmp_path).update(lambda d: d.update(lastWakeAt=start + 10.0))
         code, _ = _run(world, tmp_path, _payload(), spacing_s=15.0)
         assert code == WAKE_EXIT_CODE
@@ -264,7 +289,7 @@ class TestSpacing:
         # Two hook processes with their own clocks, sharing the state file.
         a, b = World(), World()
         for world in (a, b):
-            world.at(1.0, world.set("14", True, -5.0))
+            world.at(1.0, world.set("8", True, -5.0))
         first = _run(a, tmp_path, dict(_payload(), session_id="aaaaaaaaaaaa"))
         second = _run(b, tmp_path, dict(_payload(), session_id="bbbbbbbbbbbb"))
         assert first[0] == second[0] == WAKE_EXIT_CODE
